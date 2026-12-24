@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "TripEvent",
+  "namespace": "lakehouse.mobility",
+  "doc": "One event of a NYC yellow-taxi trip: the start (pickup zone and time) or the end (dropoff zone, time and fare).",
+  "fields": [
+    {"name": "event_id", "type": "string", "doc": "Deterministic id: the same trip and event type always get the same id, so duplicates are detectable."},
+    {"name": "trip_id", "type": "string"},
+    {"name": "event_type", "type": {"type": "enum", "name": "EventType", "symbols": ["TRIP_STARTED", "TRIP_ENDED"]}},
+    {"name": "event_time", "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "When it happened (pickup or dropoff), New York local time as recorded by TLC."},
+    {"name": "zone_id", "type": "int", "doc": "TLC taxi zone, 1 to 265."},
+    {"name": "vendor_id", "type": ["null", "int"], "default": null},
+    {"name": "passenger_count", "type": ["null", "int"], "default": null},
+    {"name": "trip_distance_miles", "type": ["null", "double"], "default": null, "doc": "TRIP_ENDED only."},
+    {"name": "fare_amount", "type": ["null", "double"], "default": null, "doc": "TRIP_ENDED only, US dollars."},
+    {"name": "total_amount", "type": ["null", "double"], "default": null, "doc": "TRIP_ENDED only, US dollars."},
+    {"name": "payment_type", "type": ["null", "int"], "default": null}
+  ]
+}

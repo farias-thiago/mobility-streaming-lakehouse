@@ -1,0 +1,201 @@
+# The local stack. The core (Redpanda, SeaweedFS, Iceberg catalog, Flink) always runs; the rest sits in profiles
+# started only when a step needs it, because the whole stack at once does not fit a 16 GB laptop next to an IDE and
+# a browser (measured: memory pressure, load average above 200, Flink heartbeats timing out):
+#   query          Trino            make up-query
+#   orchestration  Airflow          make up-airflow
+#   observability  Prometheus, Grafana   make up-obs
+# Every service has a healthcheck and a memory limit. Credentials are local-only and come from ../.env.
+name: mobility
+
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: ${LOCAL_S3_ACCESS_KEY}
+  AWS_SECRET_ACCESS_KEY: ${LOCAL_S3_SECRET_KEY}
+  AWS_REGION: us-east-1
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+    ports: ["19092:19092", "18081:18081", "9644:9644"]
+    volumes: [redpanda:/var/lib/redpanda/data]
+    mem_limit: 1400m
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    entrypoint: ["sh", "-c"]
+    command:
+      - >
+        printf '{"identities":[{"name":"lakehouse","credentials":[{"accessKey":"%s","secretKey":"%s"}],
+        "actions":["Admin","Read","Write","List","Tagging"]}]}' "$$KEY" "$$SECRET" > /tmp/s3.json &&
+        exec weed server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/tmp/s3.json -volume.max=0
+    environment:
+      KEY: ${LOCAL_S3_ACCESS_KEY}
+      SECRET: ${LOCAL_S3_SECRET_KEY}
+    ports: ["8333:8333"]
+    volumes: [seaweedfs:/data]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:9333/cluster/status"]
+      interval: 5s
+      retries: 30
+
+  catalog-db:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_DB: iceberg
+      POSTGRES_USER: iceberg
+      POSTGRES_PASSWORD: ${LOCAL_CATALOG_DB_PASSWORD}
+    volumes: [catalog_db:/var/lib/postgresql]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iceberg -d iceberg"]
+      interval: 5s
+      retries: 30
+
+  iceberg-rest:
+    build: ./iceberg-rest
+    image: mobility/iceberg-rest:1.10.1
+    depends_on:
+      seaweedfs: {condition: service_healthy}
+      catalog-db: {condition: service_healthy}
+    environment:
+      <<: *s3-env
+      CATALOG_WAREHOUSE: s3://warehouse/
+      # Postgres, not the image's SQLite: concurrent commits from two sinks must not fail (see iceberg-rest/Dockerfile)
+      CATALOG_URI: jdbc:postgresql://catalog-db:5432/iceberg
+      CATALOG_JDBC_USER: iceberg
+      CATALOG_JDBC_PASSWORD: ${LOCAL_CATALOG_DB_PASSWORD}
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports: ["8181:8181"]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8181/v1/config || wget -q -O /dev/null http://localhost:8181/v1/config"]
+      interval: 5s
+      retries: 30
+
+  jobmanager:
+    build: ./flink
+    image: mobility/flink:2.1.3
+    command: jobmanager
+    depends_on:
+      iceberg-rest: {condition: service_healthy}
+      redpanda: {condition: service_healthy}
+    environment:
+      <<: *s3-env
+      FLINK_PROPERTIES: &flink-props |
+        jobmanager.rpc.address: jobmanager
+        jobmanager.memory.process.size: 1000m
+        taskmanager.memory.process.size: 1800m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+        execution.checkpointing.interval: 30s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.min-pause: 20s
+        execution.checkpointing.timeout: 10min
+        execution.checkpointing.tolerable-failed-checkpoints: 5
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        heartbeat.timeout: 180000
+        state.backend.type: rocksdb
+        execution.checkpointing.dir: s3://warehouse/flink/checkpoints
+        s3.endpoint: http://seaweedfs:8333
+        s3.path.style.access: true
+        s3.access-key: ${LOCAL_S3_ACCESS_KEY}
+        s3.secret-key: ${LOCAL_S3_SECRET_KEY}
+        metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+        metrics.reporter.prom.port: 9249
+    ports: ["8081:8081"]
+    volumes: ["../flink:/opt/jobs:ro"]
+    mem_limit: 1200m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8081/overview"]
+      interval: 5s
+      retries: 30
+
+  taskmanager:
+    image: mobility/flink:2.1.3
+    command: taskmanager
+    restart: on-failure  # a slow boot (actor system timeout) under load should retry, not stay down
+    depends_on:
+      jobmanager: {condition: service_healthy}
+    environment:
+      <<: *s3-env
+      FLINK_PROPERTIES: *flink-props
+    volumes: ["../flink:/opt/jobs:ro"]
+    mem_limit: 2000m
+
+  trino:
+    image: trinodb/trino:484
+    profiles: [query]
+    depends_on:
+      iceberg-rest: {condition: service_healthy}
+    environment:
+      LOCAL_S3_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY}
+      LOCAL_S3_SECRET_KEY: ${LOCAL_S3_SECRET_KEY}
+    ports: ["8080:8080"]
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+      - ./trino/jvm.config:/etc/trino/jvm.config:ro
+    mem_limit: 2000m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      interval: 5s
+      retries: 40
+      start_period: 600s  # starts last and slowest when the whole stack boots together
+
+  airflow:
+    image: apache/airflow:3.4.1
+    profiles: [orchestration]
+    command: standalone
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      AIRFLOW__API__PORT: "8080"
+      AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "60"
+      AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "60"
+    ports: ["8088:8080"]
+    volumes:
+      - ../airflow/dags:/opt/airflow/dags
+      - airflow:/opt/airflow
+    mem_limit: 1600m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [observability]
+    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    mem_limit: 300m
+
+  grafana:
+    image: grafana/grafana:13.0.16
+    profiles: [observability]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes: ["./grafana/provisioning:/etc/grafana/provisioning:ro"]
+    ports: ["3000:3000"]
+    mem_limit: 300m
+
+volumes:
+  redpanda: {}
+  seaweedfs: {}
+  catalog_db: {}
+  airflow: {}

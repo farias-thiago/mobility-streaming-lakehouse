@@ -1,0 +1,21 @@
+# Data contract for the trip-events topic. The Avro schema (trip_event.avsc) fixes the shape; this file adds the
+# rules a valid event must also meet, the delivery guarantees and the owner. Flink enforces the rules: an event that
+# breaks one goes to the dead-letter topic, never to the lakehouse. CI checks schema changes stay BACKWARD compatible.
+name: trip-events
+topic: mobility.trip-events.v1
+dead_letter_topic: mobility.trip-events.dlq
+schema: trip_event.avsc
+compatibility: BACKWARD
+owner: mobility-data-platform
+freshness_slo: 99% of events queryable in Iceberg within 2 minutes of event time
+delivery: at-least-once from producers; exactly-once into Iceberg (dedup on event_id)
+rules:
+  - id: zone_in_range
+    sql: zone_id BETWEEN 1 AND 265
+  - id: fare_not_negative
+    sql: event_type <> 'TRIP_ENDED' OR fare_amount >= 0
+  - id: distance_not_negative
+    sql: event_type <> 'TRIP_ENDED' OR trip_distance_miles >= 0
+late_data:
+  watermark: 2 minutes behind the highest event time seen
+  allowed_lateness: 1 hour (windows are corrected); later events go to a late-events table and are counted

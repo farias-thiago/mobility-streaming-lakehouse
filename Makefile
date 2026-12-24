@@ -1,0 +1,36 @@
+COMPOSE = docker compose --env-file .env -f docker/compose.yaml
+
+.PHONY: up up-query up-airflow up-obs down ps logs bucket smoke
+
+.env:
+	cp .env.example .env
+	perl -pi -e "s/change-me-local-only/$$(openssl rand -hex 16)/" .env
+
+up: .env  ## build and start the core (Redpanda, S3, Iceberg catalog, Flink), then create the warehouse bucket
+	$(COMPOSE) up -d --build --wait
+	$(MAKE) bucket
+
+up-query:  ## Trino (needed for DDL, checks and the report)
+	$(COMPOSE) --profile query up -d --wait trino
+
+up-airflow:
+	$(COMPOSE) --profile orchestration up -d --wait airflow
+
+up-obs:
+	$(COMPOSE) --profile observability up -d --wait prometheus grafana
+
+down:  ## stop everything, profiles included (volumes kept)
+	$(COMPOSE) --profile query --profile orchestration --profile observability down
+
+ps:
+	$(COMPOSE) ps
+
+logs:
+	$(COMPOSE) logs -f --tail=100
+
+bucket:  ## create the warehouse bucket if it is not there yet
+	$(COMPOSE) exec -T seaweedfs sh -c 'echo s3.bucket.list | weed shell -master=localhost:9333 | grep -qw warehouse \
+	  || echo "s3.bucket.create -name warehouse" | weed shell -master=localhost:9333 >/dev/null'
+
+smoke:  ## Flink writes a row to Iceberg through the REST catalog, Trino reads it back
+	scripts/smoke.sh
