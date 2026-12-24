@@ -1,6 +1,7 @@
 """Check the lakehouse against the replay's ground truth (data/replay/manifest.json and events.parquet).
 
     python -m mobility_lakehouse.verify bronze
+    python -m mobility_lakehouse.verify silver
 
 Bronze must hold every valid event exactly once, and the rejected table exactly the injected contract breaks.
 The per zone × event type comparison catches the wrong events arriving even when the totals happen to match.
@@ -11,6 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 
 import pandas as pd
 
@@ -75,11 +78,59 @@ def bronze() -> dict:
     return {k: {"actual": a, "expected": e, "ok": a == e} for k, (a, e) in checks.items()}
 
 
+def cents(x) -> Decimal:
+    """Money as Flink casts it to DECIMAL(12, 2): half up, from the double's shortest decimal form."""
+    return Decimal(repr(float(x))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def expected_silver(log: pd.DataFrame) -> pd.DataFrame:
+    """Windows the stream must produce: valid first copies, minus the events injected beyond the lateness limit."""
+    ev = expected_bronze(log)
+    ev = ev[ev["late_bucket"] != "beyond"].copy()
+    ev["window_start"] = ev["event_time"].dt.floor("5min")
+    ev["amount"] = [
+        cents(a) if t == "TRIP_ENDED" else Decimal(0) for a, t in zip(ev["total_amount"], ev["event_type"], strict=True)
+    ]
+    g = ev.groupby(["zone_id", "window_start"])
+    return pd.DataFrame({
+        "pickups": g["event_type"].apply(lambda s: int((s == "TRIP_STARTED").sum())),
+        "dropoffs": g["event_type"].apply(lambda s: int((s == "TRIP_ENDED").sum())),
+        "revenue": g["amount"].sum(),
+    })  # fmt: skip
+
+
+def silver() -> dict:
+    m = json.loads((REPLAY / "manifest.json").read_text())
+    log = pd.read_parquet(REPLAY / "events.parquet")
+    exp = expected_silver(log)
+    rows = trino("SELECT zone_id, window_start, pickups, dropoffs, revenue FROM silver.zone_demand_5m")
+    act = pd.DataFrame(rows, columns=["zone_id", "window_start", "pickups", "dropoffs", "revenue"])
+    act["window_start"] = pd.to_datetime(act["window_start"])
+    act = act.set_index(["zone_id", "window_start"])
+    both = exp.add_suffix("_exp").join(act.add_suffix("_act"), how="outer")
+    differ = both[
+        (both["pickups_exp"].fillna(0) != both["pickups_act"].fillna(0))
+        | (both["dropoffs_exp"].fillna(0) != both["dropoffs_act"].fillna(0))
+        | (both["revenue_exp"].fillna(Decimal(0)) != both["revenue_act"].fillna(Decimal(0)))
+    ]
+    late_ids = {r[0] for r in trino("SELECT event_id FROM silver.late_events")}
+    late_exp = set(expected_bronze(log).query("late_bucket == 'beyond'")["event_id"])
+    reconcile = trino((Path(__file__).resolve().parents[2] / "trino" / "reconcile.sql").read_text())
+    checks = {
+        "silver_windows": (len(act), len(exp)),
+        "silver_cells_that_differ_from_ground_truth": (len(differ), 0),
+        "late_events": (len(late_ids), m["late_beyond"]),
+        "late_events_are_exactly_the_injected_ones": (late_ids == late_exp, True),
+        "reconciliation_bronze_minus_late_vs_silver": (len(reconcile), 0),
+    }
+    return {k: {"actual": a, "expected": e, "ok": a == e} for k, (a, e) in checks.items()}
+
+
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    a.add_argument("layer", choices=["bronze"])
+    a.add_argument("layer", choices=["bronze", "silver"])
     args = a.parse_args()
-    result = bronze() if args.layer == "bronze" else {}
+    result = bronze() if args.layer == "bronze" else silver()
     print(json.dumps(result, indent=2, default=str))
     sys.exit(0 if all(v["ok"] for v in result.values()) else 1)
 

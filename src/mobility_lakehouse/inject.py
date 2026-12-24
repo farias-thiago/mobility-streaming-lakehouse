@@ -33,6 +33,8 @@ class Faults:
     drops: int = 12
     drop_share: float = 0.8
     min_zone_hour_pickups: int = 40  # anomalies only where a zone-hour has enough pickups to judge
+    block_gap_minutes: int = 60  # a gap this long in event time ends a replay block (e.g. day 3 → next month)
+    tail_margin_minutes: int = 10  # regular traffic must keep flowing this long after a late event is sent
 
 
 def _choose_zone_hours(starts: pd.DataFrame, n: int, rng, exclude: set, min_pickups: int) -> pd.DataFrame:
@@ -109,7 +111,14 @@ def inject(events: pd.DataFrame, faults: Faults = Faults()) -> tuple[pd.DataFram
     log["delay_s"] = rng.integers(0, faults.jitter_seconds + 1, len(log))
     log["late_bucket"] = "none"
     valid = log.index[log["invalid_rule"].isna()]
-    late = rng.choice(valid, size=int(round(len(valid) * faults.late_rate)), replace=False)
+    # A stream only knows an event is late from the events that arrive after it. Past the end of a replay block
+    # nothing arrives, so a late event there could never be seen as late: keep late events where traffic follows.
+    order = log["event_time"].sort_values()
+    block = (order.diff() > pd.Timedelta(minutes=faults.block_gap_minutes)).cumsum()
+    block_end = order.groupby(block).transform("max").reindex(log.index)
+    tail = pd.Timedelta(minutes=faults.beyond_minutes[1] + faults.tail_margin_minutes)
+    eligible = valid[(log.loc[valid, "event_time"] + tail <= block_end.loc[valid]).to_numpy()]
+    late = rng.choice(eligible, size=int(round(len(valid) * faults.late_rate)), replace=False)
     n_beyond = int(round(len(late) * faults.late_beyond_share))
     beyond, within = late[:n_beyond], late[n_beyond:]
     lo, hi = faults.within_minutes

@@ -16,3 +16,11 @@ CREATE TABLE IF NOT EXISTS iceberg.bronze.trip_events_rejected (
   event_id VARCHAR, event_type VARCHAR, event_time TIMESTAMP(6), zone_id INTEGER, fare_amount DOUBLE,
   trip_distance_miles DOUBLE, rule VARCHAR, kafka_partition INTEGER, kafka_offset BIGINT, processed_at TIMESTAMP(6)
 ) WITH (format = 'PARQUET');
+
+-- Events more than an hour behind the latest event time seen in their partition: kept out of the silver windows,
+-- counted here (watermark_at = that latest event time).
+-- (silver.zone_demand_5m is created by the Flink job, which declares its primary key for upserts.)
+CREATE TABLE IF NOT EXISTS iceberg.silver.late_events (
+  event_id VARCHAR, event_type VARCHAR, event_time TIMESTAMP(6), zone_id INTEGER, total_amount DECIMAL(12, 2),
+  watermark_at TIMESTAMP(6), minutes_behind INTEGER
+) WITH (format = 'PARQUET');

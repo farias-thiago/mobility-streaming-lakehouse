@@ -97,7 +97,9 @@ def trino(sql: str) -> list[tuple]:
     )
     cur = conn.cursor()
     rows: list[tuple] = []
-    for statement in [s.strip() for s in sql.split(";") if s.strip() and not s.strip().startswith("--")]:
+    # drop comment lines first: a ';' inside a comment must not split a statement
+    body = "\n".join(line for line in sql.splitlines() if not line.strip().startswith("--"))
+    for statement in [s.strip() for s in body.split(";") if s.strip()]:
         cur.execute(statement)
         rows = cur.fetchall()
     return rows

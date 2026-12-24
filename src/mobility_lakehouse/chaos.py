@@ -20,7 +20,7 @@ import time
 
 from mobility_lakehouse.flink import COMPOSE, _rest, ddl, jobs, stop, submit, trino
 from mobility_lakehouse.produce import DATA
-from mobility_lakehouse.verify import bronze
+from mobility_lakehouse.verify import bronze, silver
 
 PIPELINE = "ingest-trip-events"
 
@@ -38,7 +38,10 @@ def reset() -> None:
     if jid:
         _rest("PATCH", f"/jobs/{jid}?mode=cancel")
         time.sleep(5)
-    trino("DROP TABLE IF EXISTS bronze.trip_events; DROP TABLE IF EXISTS bronze.trip_events_rejected")
+    trino(
+        "DROP TABLE IF EXISTS bronze.trip_events; DROP TABLE IF EXISTS bronze.trip_events_rejected; "
+        "DROP TABLE IF EXISTS silver.zone_demand_5m; DROP TABLE IF EXISTS silver.late_events"
+    )
     ddl()
     for topic, partitions in (("mobility.trip-events.v1", "4"), ("mobility.trip-events.dlq", "1")):
         subprocess.run([*COMPOSE, "exec", "-T", "redpanda", "rpk", "topic", "delete", topic], capture_output=True)
@@ -130,7 +133,7 @@ def main() -> None:
     rows = wait_until_settled(manifest["expected_bronze"])
     total_restores = restores(jid)
     log("bronze settled", rows=rows)
-    checks = bronze()
+    checks = bronze() | silver()
     checks["every_crash_forced_a_restore"] = {"actual": total_restores, "expected": f">= {args.crashes}",
                                              "ok": total_restores >= args.crashes}  # fmt: skip
     checks["savepoint_taken_mid_stream"] = {"actual": sending_at_savepoint, "expected": True,

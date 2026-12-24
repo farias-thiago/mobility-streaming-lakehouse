@@ -1,8 +1,15 @@
--- Job 1: trip events from Redpanda into Iceberg bronze, exactly once.
+-- Job 1: trip events from Redpanda into Iceberg bronze (exactly once) and silver demand windows.
 --   * contract rules (contracts/trip_event.contract.yaml): a breaking event goes to the dead-letter topic and to
 --     bronze.trip_events_rejected, never to bronze.trip_events;
 --   * duplicates: keep the first copy of each event_id (state kept 6 h, far longer than any replay delay);
 --   * exactly once: Kafka offsets and Iceberg commits are both part of Flink's checkpoint.
+--   * silver: pickups, dropoffs and revenue per zone and 5-minute window, written as upserts, so an event that
+--     arrives late still corrects its window; an event more than an hour behind the latest event time already
+--     seen in its partition is too late: it goes to silver.late_events and is counted, never silently dropped.
+--     The reference is a running max kept in checkpointed state, not CURRENT_WATERMARK: Flink does not checkpoint
+--     watermarks, so after a restore the replayed events met an empty watermark and too-late events slipped into
+--     silver (the chaos test caught 3,853 of them). With checkpointed state the decision is the same with or
+--     without crashes;
 -- {{TRIP_EVENT_AVSC}} is replaced by the contract's Avro schema when the job is submitted (mobility_lakehouse.flink).
 
 SET 'pipeline.name' = 'ingest-trip-events';
@@ -63,8 +70,23 @@ CREATE TEMPORARY TABLE dead_letters (
   'properties.transaction.timeout.ms' = '600000'
 );
 
+-- upsert target: the primary key becomes the Iceberg identifier fields (format v2, equality deletes)
+CREATE TABLE IF NOT EXISTS lake.silver.zone_demand_5m (
+  zone_id INT NOT NULL,
+  window_start TIMESTAMP(6) NOT NULL,
+  pickups BIGINT,
+  dropoffs BIGINT,
+  revenue DECIMAL(18, 2),
+  last_arrival TIMESTAMP(6),
+  PRIMARY KEY (zone_id, window_start) NOT ENFORCED
+) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
+
 CREATE TEMPORARY VIEW checked AS
 SELECT *,
+  -- latest event time seen so far in this partition, in offset order; checkpointed with the offsets, so a
+  -- replay after a restore sees exactly the same value for each event
+  MAX(event_time) OVER (PARTITION BY kafka_partition ORDER BY proc_time
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS high_mark,
   CASE
     WHEN zone_id NOT BETWEEN 1 AND 265 THEN 'zone_in_range'
     WHEN event_type = 'TRIP_ENDED' AND fare_amount < 0 THEN 'fare_not_negative'
@@ -77,6 +99,11 @@ SELECT * FROM (
   SELECT *, ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY proc_time ASC) AS copy_no
   FROM checked WHERE broken_rule IS NULL
 ) WHERE copy_no = 1;
+
+CREATE TEMPORARY VIEW on_time AS
+SELECT *, TIMESTAMPADD(MINUTE, -MOD(MINUTE(event_time), 5), FLOOR(event_time TO MINUTE)) AS window_start
+FROM first_copies
+WHERE event_time >= high_mark - INTERVAL '1' HOUR;
 
 EXECUTE STATEMENT SET
 BEGIN
@@ -95,4 +122,19 @@ BEGIN
   SELECT event_id, event_type, event_time, zone_id, fare_amount, trip_distance_miles, broken_rule,
          kafka_partition, kafka_offset, CAST(CURRENT_TIMESTAMP AS TIMESTAMP(6))
   FROM checked WHERE broken_rule IS NOT NULL;
+
+  INSERT INTO lake.silver.zone_demand_5m
+  SELECT zone_id, CAST(window_start AS TIMESTAMP(6)),
+         COUNT(*) FILTER (WHERE event_type = 'TRIP_STARTED'),
+         COUNT(*) FILTER (WHERE event_type = 'TRIP_ENDED'),
+         CAST(COALESCE(SUM(CAST(total_amount AS DECIMAL(12, 2))) FILTER (WHERE event_type = 'TRIP_ENDED'), 0) AS DECIMAL(18, 2)),
+         MAX(CAST(kafka_timestamp AS TIMESTAMP(6)))
+  FROM on_time
+  GROUP BY zone_id, window_start;
+
+  INSERT INTO lake.silver.late_events
+  SELECT event_id, event_type, event_time, zone_id, CAST(total_amount AS DECIMAL(12, 2)), CAST(high_mark AS TIMESTAMP(6)),
+         TIMESTAMPDIFF(MINUTE, event_time, high_mark)
+  FROM first_copies
+  WHERE event_time < high_mark - INTERVAL '1' HOUR;
 END;

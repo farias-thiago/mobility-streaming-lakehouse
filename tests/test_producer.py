@@ -99,6 +99,18 @@ def test_late_buckets_stay_away_from_the_one_hour_limit(injected):
     assert log.loc[log["late_bucket"] == "none", "delay_s"].max() <= faults.jitter_seconds + 120
 
 
+def test_late_events_are_followed_by_regular_traffic(injected):
+    # a stream judges lateness from later arrivals: past the end of a replay block it cannot, so no late event there
+    _, log, _, faults = injected
+    order = log["event_time"].sort_values()
+    block = (order.diff() > pd.Timedelta(minutes=faults.block_gap_minutes)).cumsum()
+    block_end = order.groupby(block).transform("max").reindex(log.index)
+    late = log["late_bucket"] != "none"
+    margin = pd.Timedelta(minutes=faults.tail_margin_minutes)
+    assert late.any()
+    assert (log.loc[late, "send_at"] + margin <= block_end[late]).all()
+
+
 def test_stream_is_sorted_by_send_time_and_out_of_order_in_event_time(injected):
     _, log, _, _ = injected
     assert log["send_at"].is_monotonic_increasing

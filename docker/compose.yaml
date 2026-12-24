@@ -46,7 +46,7 @@ services:
       SECRET: ${LOCAL_S3_SECRET_KEY}
     ports: ["8333:8333"]
     volumes: [seaweedfs:/data]
-    mem_limit: 512m
+    mem_limit: 1024m  # 512m was OOM-killed while a savepoint uploaded in parts
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:9333/cluster/status"]
       interval: 5s
