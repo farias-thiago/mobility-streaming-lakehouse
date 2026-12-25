@@ -1,0 +1,22 @@
+{
+  "method": "seasonal",
+  "threshold": 3.5,
+  "min_median": 10.0,
+  "window": "1 h hopping every 15 min",
+  "train_weeks": 13,
+  "pool_slots": 1,
+  "level": {
+    "window": "24h",
+    "coverage_hours": 23,
+    "clip": [
+      0.5,
+      2.0
+    ]
+  },
+  "tuned_on": "2026-09",
+  "baselines": {
+    "seasonal": 3.5,
+    "rolling": 2.75,
+    "static": 0.995
+  }
+}

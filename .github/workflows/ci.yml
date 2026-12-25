@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check src tests && uv run ruff format --check src tests
+      - name: Unit tests
+        run: uv run pytest -q
+      - name: Anomaly gate (re-score the frozen October sample; must not regress and must beat both baselines)
+        run: uv run python -m mobility_lakehouse.anomaly gate

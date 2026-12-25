@@ -10,7 +10,12 @@
 --     watermarks, so after a restore the replayed events met an empty watermark and too-late events slipped into
 --     silver (the chaos test caught 3,853 of them). With checkpointed state the decision is the same with or
 --     without crashes;
--- {{TRIP_EVENT_AVSC}} is replaced by the contract's Avro schema when the job is submitted (mobility_lakehouse.flink).
+--   * zone windows for the scoring job (20_score.sql): pickups per zone in 1-hour windows sliding every 15 minutes,
+--     with the zone's previous 24 hours, published to mobility.zone-windows.v1. Scoring runs as its own job: a model
+--     change restarts it without touching ingestion, and Flink's planner handles two small jobs in seconds where
+--     one job with every step took minutes, and sometimes never finished.
+-- The contract's Avro schema (in double braces) is filled when the job is submitted (mobility_lakehouse.flink.render).
+-- Comment lines are stripped before the script goes to the SQL client.
 
 SET 'pipeline.name' = 'ingest-trip-events';
 SET 'table.exec.state.ttl' = '6 h';
@@ -81,6 +86,23 @@ CREATE TABLE IF NOT EXISTS lake.silver.zone_demand_5m (
   PRIMARY KEY (zone_id, window_start) NOT ENFORCED
 ) WITH ('format-version' = '2', 'write.upsert.enabled' = 'true');
 
+CREATE TEMPORARY TABLE zone_windows (
+  zone_id INT,
+  window_start TIMESTAMP(3),
+  window_end TIMESTAMP(3),
+  pickups BIGINT,
+  pickups_prev_day BIGINT,
+  first_in_day TIMESTAMP(3)
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'mobility.zone-windows.v1',
+  'properties.bootstrap.servers' = 'redpanda:9092',
+  'format' = 'json',
+  'sink.delivery-guarantee' = 'exactly-once',
+  'sink.transactional-id-prefix' = 'flink-ingest-windows',
+  'properties.transaction.timeout.ms' = '600000'
+);
+
 CREATE TEMPORARY VIEW checked AS
 SELECT *,
   -- latest event time seen so far in this partition, in offset order; checkpointed with the offsets, so a
@@ -104,6 +126,23 @@ CREATE TEMPORARY VIEW on_time AS
 SELECT *, TIMESTAMPADD(MINUTE, -MOD(MINUTE(event_time), 5), FLOOR(event_time TO MINUTE)) AS window_start
 FROM first_copies
 WHERE event_time >= high_mark - INTERVAL '1' HOUR;
+
+CREATE TEMPORARY VIEW pickups_on_time AS
+SELECT zone_id, event_time FROM on_time WHERE event_type = 'TRIP_STARTED';
+
+CREATE TEMPORARY VIEW hop_pickups AS
+SELECT zone_id, window_start, window_end, window_time, COUNT(*) AS pickups
+FROM TABLE(HOP(TABLE pickups_on_time, DESCRIPTOR(event_time), INTERVAL '15' MINUTE, INTERVAL '1' HOUR))
+GROUP BY zone_id, window_start, window_end, window_time;
+
+-- the zone's previous 24 hours of windows (the current one taken back out); a quiet window is never emitted, so it
+-- counts as zero pickups
+CREATE TEMPORARY VIEW with_history AS
+SELECT zone_id, window_start, window_end, pickups,
+  SUM(pickups) OVER day_before - pickups AS pickups_prev_day,
+  MIN(window_start) OVER day_before AS first_in_day
+FROM hop_pickups
+WINDOW day_before AS (PARTITION BY zone_id ORDER BY window_time RANGE BETWEEN INTERVAL '24' HOUR PRECEDING AND CURRENT ROW);
 
 EXECUTE STATEMENT SET
 BEGIN
@@ -137,4 +176,8 @@ BEGIN
          TIMESTAMPDIFF(MINUTE, event_time, high_mark)
   FROM first_copies
   WHERE event_time < high_mark - INTERVAL '1' HOUR;
+
+  INSERT INTO zone_windows
+  SELECT zone_id, window_start, window_end, pickups, pickups_prev_day, first_in_day
+  FROM with_history;
 END;

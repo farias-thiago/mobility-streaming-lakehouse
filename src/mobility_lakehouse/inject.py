@@ -28,24 +28,42 @@ class Faults:
     beyond_minutes: tuple[int, int] = (75, 180)  # ...or well outside, so no event sits on the boundary
     invalid_rate: float = 0.001
     jitter_seconds: int = 20
-    spikes: int = 12
-    spike_factor: float = 2.0  # extra pickups = factor × the zone-hour's own pickups
-    drops: int = 12
-    drop_share: float = 0.8
+    spikes: int = 150
+    spike_factor: tuple[float, float] = (0.3, 2.0)  # extra pickups = factor × the zone-hour's own pickups, drawn
+    drops: int = 150
+    drop_share: tuple[float, float] = (0.3, 0.8)  # share of the zone-hour's pickups removed, drawn per anomaly
     min_zone_hour_pickups: int = 40  # anomalies only where a zone-hour has enough pickups to judge
+    anomaly_spacing_hours: int = 6  # two anomalies in one zone stay this far apart, so each is judged alone
     block_gap_minutes: int = 60  # a gap this long in event time ends a replay block (e.g. day 3 → next month)
     tail_margin_minutes: int = 10  # regular traffic must keep flowing this long after a late event is sent
 
 
-def _choose_zone_hours(starts: pd.DataFrame, n: int, rng, exclude: set, min_pickups: int) -> pd.DataFrame:
-    counts = (
-        starts.assign(hour=starts["event_time"].dt.floor("h")).groupby(["zone_id", "hour"]).size().rename("pickups")
-    )
-    pool = counts[counts >= min_pickups].reset_index()
-    pool = pool[~pool.apply(lambda r: (r["zone_id"], r["hour"]) in exclude, axis=1)]
-    # one anomaly per zone keeps them independent of each other
-    pool = pool.sample(frac=1, random_state=rng).drop_duplicates("zone_id")
-    return pool.head(n).reset_index(drop=True)
+def _blocks(times: pd.Series, gap_minutes: int) -> pd.Series:
+    """End of the replay block each timestamp belongs to (a block ends at a gap in event time)."""
+    order = times.sort_values()
+    block = (order.diff() > pd.Timedelta(minutes=gap_minutes)).cumsum()
+    return order.groupby(block).transform("max").reindex(times.index)
+
+
+def _choose_zone_hours(
+    starts: pd.DataFrame, n: int, rng, taken: list, faults: Faults, block_end: pd.Series
+) -> pd.DataFrame:
+    hours = starts["event_time"].dt.floor("h")
+    counts = starts.assign(hour=hours).groupby(["zone_id", "hour"]).size().rename("pickups").reset_index()
+    # the hour must close well before its block ends, or no window over it would ever be emitted downstream
+    ends = block_end.loc[starts.index].groupby(hours).max()
+    tail = pd.Timedelta(hours=1, minutes=faults.tail_margin_minutes + 60)
+    counts = counts[(counts["pickups"] >= faults.min_zone_hour_pickups)
+                    & (counts["hour"] + tail <= counts["hour"].map(ends))]  # fmt: skip
+    spacing = pd.Timedelta(hours=faults.anomaly_spacing_hours)
+    chosen = []
+    for r in counts.sample(frac=1, random_state=rng).itertuples(index=False):
+        if all(z != r.zone_id or abs(h - r.hour) >= spacing for z, h in taken):
+            chosen.append(r)
+            taken.append((r.zone_id, r.hour))
+            if len(chosen) == n:
+                break
+    return pd.DataFrame(chosen).reset_index(drop=True)
 
 
 def inject(events: pd.DataFrame, faults: Faults = Faults()) -> tuple[pd.DataFrame, dict]:
@@ -55,12 +73,13 @@ def inject(events: pd.DataFrame, faults: Faults = Faults()) -> tuple[pd.DataFram
     starts = log[log["event_type"] == "TRIP_STARTED"]
 
     # 1. demand anomalies
-    spikes = _choose_zone_hours(starts, faults.spikes, rng, set(), faults.min_zone_hour_pickups)
-    taken = set(zip(spikes["zone_id"], spikes["hour"], strict=True))
-    drops = _choose_zone_hours(starts, faults.drops, rng, taken, faults.min_zone_hour_pickups)
+    block_end = _blocks(log["event_time"], faults.block_gap_minutes)
+    taken: list = []
+    spikes = _choose_zone_hours(starts, faults.spikes, rng, taken, faults, block_end)
+    drops = _choose_zone_hours(starts, faults.drops, rng, taken, faults, block_end)
     anomalies, extra = [], []
     for i, r in spikes.iterrows():
-        aid, n = f"spike-{i:02d}", int(round(r["pickups"] * faults.spike_factor))
+        aid, n = f"spike-{i:02d}", int(round(r["pickups"] * rng.uniform(*faults.spike_factor)))
         times = r["hour"] + pd.to_timedelta(np.sort(rng.integers(0, 3600, n)), unit="s")
         trip_ids = [f"{aid}-{k:05d}" for k in range(n)]
         extra.append(
@@ -85,7 +104,7 @@ def inject(events: pd.DataFrame, faults: Faults = Faults()) -> tuple[pd.DataFram
             & (log["event_time"].dt.floor("h") == r["hour"])
         )
         idx = log.index[in_window]
-        removed = rng.choice(idx, size=int(round(len(idx) * faults.drop_share)), replace=False)
+        removed = rng.choice(idx, size=int(round(len(idx) * rng.uniform(*faults.drop_share))), replace=False)
         log = log.drop(index=removed)
         anomalies.append({"anomaly_id": aid, "kind": "drop", "zone_id": int(r["zone_id"]), "hour": r["hour"],
                           "base_pickups": int(r["pickups"]), "delta": -len(removed)})  # fmt: skip
@@ -113,9 +132,7 @@ def inject(events: pd.DataFrame, faults: Faults = Faults()) -> tuple[pd.DataFram
     valid = log.index[log["invalid_rule"].isna()]
     # A stream only knows an event is late from the events that arrive after it. Past the end of a replay block
     # nothing arrives, so a late event there could never be seen as late: keep late events where traffic follows.
-    order = log["event_time"].sort_values()
-    block = (order.diff() > pd.Timedelta(minutes=faults.block_gap_minutes)).cumsum()
-    block_end = order.groupby(block).transform("max").reindex(log.index)
+    block_end = _blocks(log["event_time"], faults.block_gap_minutes)
     tail = pd.Timedelta(minutes=faults.beyond_minutes[1] + faults.tail_margin_minutes)
     eligible = valid[(log.loc[valid, "event_time"] + tail <= block_end.loc[valid]).to_numpy()]
     late = rng.choice(eligible, size=int(round(len(valid) * faults.late_rate)), replace=False)

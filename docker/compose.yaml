@@ -111,6 +111,8 @@ services:
         execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
         heartbeat.timeout: 180000
         state.backend.type: rocksdb
+        # only the changed RocksDB files go up each time: full 94 MB snapshots took up to 72 s once gold was added
+        execution.checkpointing.incremental: true
         execution.checkpointing.dir: s3://warehouse/flink/checkpoints
         s3.endpoint: http://seaweedfs:8333
         s3.path.style.access: true

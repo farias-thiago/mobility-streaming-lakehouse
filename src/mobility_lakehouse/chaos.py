@@ -2,12 +2,13 @@
 
     python -m mobility_lakehouse.chaos [--crashes 2] [--rate 8000]
 
-Steps: reset bronze, both topics and the consumer group; start the ingest job; send the replay at a fixed rate
+Steps: reset the tables, topics and consumer groups; start the ingest and scoring jobs; send the replay at a fixed rate
 (about three minutes), so the stream is still flowing during every fault; kill the TaskManager container with
 SIGKILL from outside (inside, the JVM is PID 1 and ignores SIGKILL) and start it again, as an orchestrator would;
 then stop the job with a savepoint and resume from it. The test passes only if every crash forced a restore from a
 checkpoint, the savepoint was taken while the producer was still sending, and bronze still holds every valid
-event exactly once. The timeline and the checks go to data/chaos_report.json.
+event exactly once. The scoring job runs through the same crashes; `python -m mobility_lakehouse.anomaly evaluate`
+checks its output afterwards. The timeline and the checks go to data/chaos_report.json.
 """
 
 from __future__ import annotations
@@ -23,30 +24,36 @@ from mobility_lakehouse.produce import DATA
 from mobility_lakehouse.verify import bronze, silver
 
 PIPELINE = "ingest-trip-events"
+SCORING = "score-zone-demand"
+TOPICS = (("mobility.trip-events.v1", "4"), ("mobility.trip-events.dlq", "1"), ("mobility.zone-windows.v1", "1"),
+          ("mobility.zone-alerts.v1", "1"))  # fmt: skip
 
 
 def _sh(*args: str) -> str:
     return subprocess.run([*COMPOSE, *args], check=True, capture_output=True, text=True).stdout
 
 
-def running_job() -> str | None:
-    return next((j["jid"] for j in jobs() if j["name"] == PIPELINE and j["state"] in ("RUNNING", "RESTARTING")), None)
+def running_job(name: str = PIPELINE) -> str | None:
+    return next((j["jid"] for j in jobs() if j["name"] == name and j["state"] in ("RUNNING", "RESTARTING")), None)
 
 
 def reset() -> None:
-    jid = running_job()
-    if jid:
-        _rest("PATCH", f"/jobs/{jid}?mode=cancel")
-        time.sleep(5)
+    for name in (PIPELINE, SCORING):
+        jid = running_job(name)
+        if jid:
+            _rest("PATCH", f"/jobs/{jid}?mode=cancel")
+            time.sleep(5)
     trino(
         "DROP TABLE IF EXISTS bronze.trip_events; DROP TABLE IF EXISTS bronze.trip_events_rejected; "
-        "DROP TABLE IF EXISTS silver.zone_demand_5m; DROP TABLE IF EXISTS silver.late_events"
+        "DROP TABLE IF EXISTS silver.zone_demand_5m; DROP TABLE IF EXISTS silver.late_events; "
+        "DROP TABLE IF EXISTS gold.zone_demand_1h"
     )
     ddl()
-    for topic, partitions in (("mobility.trip-events.v1", "4"), ("mobility.trip-events.dlq", "1")):
+    for topic, partitions in TOPICS:
         subprocess.run([*COMPOSE, "exec", "-T", "redpanda", "rpk", "topic", "delete", topic], capture_output=True)
         _sh("exec", "-T", "redpanda", "rpk", "topic", "create", topic, "-p", partitions)
-    subprocess.run([*COMPOSE, "exec", "-T", "redpanda", "rpk", "group", "delete", "flink-ingest"], capture_output=True)
+    for group in ("flink-ingest", "flink-score"):
+        subprocess.run([*COMPOSE, "exec", "-T", "redpanda", "rpk", "group", "delete", group], capture_output=True)
 
 
 def crash_taskmanager() -> None:
@@ -61,6 +68,21 @@ def crash_taskmanager() -> None:
 
 def restores(jid: str) -> int:
     return int(_rest("GET", f"/jobs/{jid}/checkpoints")["counts"]["restored"])
+
+
+def completed(jid: str) -> int:
+    return int(_rest("GET", f"/jobs/{jid}/checkpoints")["counts"]["completed"])
+
+
+def wait_for_checkpoint(jid: str, after: int, timeout: int = 600) -> int:
+    """A crash only tests recovery if a checkpoint completed since the job last (re)started: wait for one."""
+    end = time.time() + timeout
+    while time.time() < end:
+        n = completed(jid)
+        if n > after:
+            return n
+        time.sleep(2)
+    raise TimeoutError("no checkpoint completed before the planned crash")
 
 
 def wait_for_restore(jid: str, before: int, timeout: int = 600) -> int:
@@ -87,6 +109,17 @@ def wait_until_settled(expected: int, timeout: int = 1800) -> int:
     raise TimeoutError("bronze did not settle")
 
 
+def wait_until_gold_settled(timeout: int = 900) -> int:
+    end, last = time.time() + timeout, -1
+    while time.time() < end:
+        n = trino("SELECT count(*) FROM gold.zone_demand_1h")[0][0]
+        if n == last and n > 0:
+            return n
+        last = n
+        time.sleep(60)
+    raise TimeoutError("gold did not settle")
+
+
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     a.add_argument("--crashes", type=int, default=2)
@@ -99,20 +132,25 @@ def main() -> None:
     log = lambda event, **kw: timeline.append({"t": time.strftime("%H:%M:%S"), "event": event, **kw})  # noqa: E731
 
     reset()
-    log("reset", detail="bronze tables, both topics and the consumer group recreated")
+    log("reset", detail="tables, topics and consumer groups recreated")
     submit("10_ingest")
     jid = running_job()
     log("job started", job=jid)
+    submit("20_score")
+    log("scoring job started", job=running_job(SCORING))
     producer = subprocess.Popen([sys.executable, "-m", "mobility_lakehouse.produce", "send", "--rate", str(args.rate)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)  # fmt: skip
     log("producer started", rate_per_second=args.rate, expected_seconds=round(duration))
+    floor = 0  # completed checkpoints when the job last (re)started
     for i in range(args.crashes):
         time.sleep(gap)
+        ckpts = wait_for_checkpoint(jid, floor)
         before = restores(jid)
         crash_taskmanager()
         log("taskmanager container killed (SIGKILL) and started again", crash=i + 1)
         after = wait_for_restore(jid, before)
-        log("job restored from its last checkpoint", restores=after)
+        floor = completed(jid)
+        log("job restored from its last checkpoint", restores=after, checkpoints_before_crash=ckpts)
     time.sleep(gap)
     path, sending_at_savepoint = None, None
     for attempt in range(10):  # a savepoint needs every task running again after the last crash
@@ -133,6 +171,7 @@ def main() -> None:
     rows = wait_until_settled(manifest["expected_bronze"])
     total_restores = restores(jid)
     log("bronze settled", rows=rows)
+    log("gold settled", rows=wait_until_gold_settled())
     checks = bronze() | silver()
     checks["every_crash_forced_a_restore"] = {"actual": total_restores, "expected": f">= {args.crashes}",
                                              "ok": total_restores >= args.crashes}  # fmt: skip

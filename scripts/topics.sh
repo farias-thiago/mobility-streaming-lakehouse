@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 rpk() { docker compose --env-file .env -f docker/compose.yaml exec -T redpanda rpk "$@"; }
 rpk topic create mobility.trip-events.v1 -p 4 -r 1 2>/dev/null || true
 rpk topic create mobility.trip-events.dlq -p 1 -r 1 2>/dev/null || true
+rpk topic create mobility.zone-windows.v1 -p 1 -r 1 2>/dev/null || true
+rpk topic create mobility.zone-alerts.v1 -p 1 -r 1 2>/dev/null || true
 REG=http://localhost:18081
 SUBJECT=mobility.trip-events.v1-value
 curl -fsS -X PUT -H "Content-Type: application/vnd.schemaregistry.v1+json" \

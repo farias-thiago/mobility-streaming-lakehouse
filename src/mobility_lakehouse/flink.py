@@ -26,11 +26,30 @@ FLINK_REST = "http://localhost:8081"
 SAVEPOINTS = ROOT / "data" / "flink_savepoints.json"
 
 
+def _env(name: str) -> str:
+    for line in (ROOT / ".env").read_text().splitlines():
+        if line.startswith(f"{name}="):
+            return line.split("=", 1)[1].strip()
+    raise KeyError(f"{name} is not set in .env")
+
+
 def render(name: str) -> str:
-    """Fill the job template: the contract's Avro schema goes in as a SQL string literal."""
+    """Fill the job template: the contract's Avro schema, the features DB password and the anomaly model."""
     text = (SQL / f"{name}.sql").read_text()
     avsc = json.dumps(json.loads((ROOT / "contracts" / "trip_event.avsc").read_text()), separators=(",", ":"))
-    return text.replace("{{TRIP_EVENT_AVSC}}", avsc.replace("'", "''"))
+    model = json.loads((ROOT / "anomaly" / "model.json").read_text())
+    values = {
+        "TRIP_EVENT_AVSC": avsc.replace("'", "''"),
+        "FEATURES_DB_PASSWORD": _env("LOCAL_CATALOG_DB_PASSWORD").replace("'", "''"),
+        "ANOMALY_THRESHOLD": repr(float(model["threshold"])),
+        "ANOMALY_MIN_MEDIAN": repr(float(model["min_median"])),
+    }
+    # comments go first: the SQL client's statement splitter is not comment-aware, and a resume (a SET line before
+    # the script) hung forever in it; a filled placeholder must never land in a comment either
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", value)
+    return text
 
 
 def pipeline_name(job_sql: str) -> str:
