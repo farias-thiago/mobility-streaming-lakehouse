@@ -23,6 +23,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SQL = ROOT / "flink" / "sql"
 COMPOSE = ["docker", "compose", "--env-file", str(ROOT / ".env"), "-f", str(ROOT / "docker" / "compose.yaml")]
+if os.environ.get("MOBILITY_CATALOG", "local") == "aws":  # the same stack, with the AWS layer (make up-aws)
+    COMPOSE[4:4] = ["--env-file", str(ROOT / "terraform" / "runner.env")]
+    COMPOSE += ["-f", str(ROOT / "docker" / "compose.aws.yaml")]
 FLINK_REST = "http://localhost:8081"
 SAVEPOINTS = ROOT / "data" / "flink_savepoints.json"
 
@@ -91,12 +94,24 @@ def stop(pipeline: str) -> str:
     raise TimeoutError("savepoint did not complete in 4 minutes")
 
 
+def on_aws() -> bool:
+    """MOBILITY_CATALOG=aws: the Iceberg tables live on Amazon S3 with the Glue catalog instead of the local stack."""
+    return os.environ.get("MOBILITY_CATALOG", "local") == "aws"
+
+
+def catalog_init() -> str:
+    if not on_aws():
+        return (SQL / "00_catalog.sql").read_text()
+    env = dict(line.split("=", 1) for line in (ROOT / "terraform" / "runner.env").read_text().split())
+    return (SQL / "00_catalog_aws.sql").read_text().replace("{{MOBILITY_AWS_BUCKET}}", env["MOBILITY_AWS_BUCKET"])
+
+
 def submit(name: str, from_savepoint: bool = False) -> str:
     job = render(name)
     if from_savepoint:
         path = json.loads(SAVEPOINTS.read_text())[pipeline_name(job)]
         job = f"SET 'execution.savepoint.path' = '{path}';\n" + job
-    for path, body in [("/tmp/00_catalog.sql", (SQL / "00_catalog.sql").read_text()), (f"/tmp/{name}.sql", job)]:
+    for path, body in [("/tmp/00_catalog.sql", catalog_init()), (f"/tmp/{name}.sql", job)]:
         subprocess.run([*COMPOSE, "exec", "-T", "jobmanager", "sh", "-c", f"cat > {path}"], input=body.encode(),
                        check=True)  # fmt: skip
     out = subprocess.run(
@@ -116,9 +131,11 @@ def trino(sql: str) -> list[tuple]:
         host=os.environ.get("MOBILITY_TRINO_HOST", "localhost"),
         port=8080,
         user="mobility",
-        catalog="iceberg",
+        catalog="aws" if on_aws() else "iceberg",
         request_timeout=300,
     )
+    if on_aws():  # our SQL names the local catalog; on AWS the same tables sit in Trino's `aws` catalog
+        sql = sql.replace("iceberg.", "aws.")
     cur = conn.cursor()
     rows: list[tuple] = []
     # drop comment lines first: a ';' inside a comment must not split a statement
@@ -135,7 +152,7 @@ def ddl() -> list[tuple]:
         line for line in (ROOT / "trino" / "ddl.sql").read_text().splitlines() if not line.startswith("--")
     )
     trino(body)
-    return trino("SELECT table_schema, table_name FROM iceberg.information_schema.tables "
+    return trino("SELECT table_schema, table_name FROM iceberg.information_schema.tables "  # aws. on AWS
                  "WHERE table_schema IN ('bronze','silver','gold') ORDER BY 1, 2")  # fmt: skip
 
 

@@ -18,3 +18,21 @@ jobs:
         run: uv run pytest -q
       - name: Anomaly gate (re-score the frozen October sample; must not regress and must beat both baselines)
         run: uv run python -m mobility_lakehouse.anomaly gate
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: hashicorp/setup-terraform@v4.0.1
+      - uses: terraform-linters/setup-tflint@v6.3.2
+        with:
+          tflint_version: v0.66.0
+      - name: Format
+        run: terraform fmt -check -recursive
+      - name: Validate (no backend, no AWS credentials)
+        run: terraform init -backend=false -input=false && terraform validate
+      - name: Lint (AWS ruleset)
+        run: tflint --init && tflint --format compact

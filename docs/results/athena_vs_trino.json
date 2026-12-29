@@ -1,0 +1,61 @@
+{
+  "checks": {
+    "bronze_rows": {
+      "athena": "1565104",
+      "trino": "1565104",
+      "equal": true,
+      "athena_bytes_scanned": 0
+    },
+    "bronze_distinct_event_ids": {
+      "athena": "1565104",
+      "trino": "1565104",
+      "equal": true,
+      "athena_bytes_scanned": 20076124
+    },
+    "rejected_rows": {
+      "athena": "1567",
+      "trino": "1567",
+      "equal": true,
+      "athena_bytes_scanned": 0
+    },
+    "silver_windows": {
+      "athena": "173608",
+      "trino": "173608",
+      "equal": true,
+      "athena_bytes_scanned": 1477446
+    },
+    "silver_pickups": {
+      "athena": "783811",
+      "trino": "783811",
+      "equal": true,
+      "athena_bytes_scanned": 2567227
+    },
+    "silver_revenue": {
+      "athena": "24610238.83",
+      "trino": "24610238.83",
+      "equal": true,
+      "athena_bytes_scanned": 5100017
+    },
+    "late_events": {
+      "athena": "9391",
+      "trino": "9391",
+      "equal": true,
+      "athena_bytes_scanned": 0
+    },
+    "gold_windows": {
+      "athena": "81429",
+      "trino": "81429",
+      "equal": true,
+      "athena_bytes_scanned": 0
+    },
+    "gold_alert_windows": {
+      "athena": "769",
+      "trino": "769",
+      "equal": true,
+      "athena_bytes_scanned": 2764
+    }
+  },
+  "all_equal": true,
+  "athena_bytes_scanned": 29223578,
+  "athena_cost_usd_at_5_per_tb": 0.000146
+}

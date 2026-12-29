@@ -8,3 +8,5 @@ data/
 terraform/.terraform/
 terraform/*.tfstate*
 terraform/terraform.tfvars
+terraform/runner.env
+terraform/tfplan

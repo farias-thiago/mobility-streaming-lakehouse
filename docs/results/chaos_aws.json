@@ -1,0 +1,153 @@
+{
+  "timeline": [
+    {
+      "t": "00:40:03",
+      "event": "reset",
+      "detail": "tables, topics and consumer groups recreated"
+    },
+    {
+      "t": "00:40:18",
+      "event": "job started",
+      "job": "65d69fe0dac2935f725643e2e67afcda"
+    },
+    {
+      "t": "00:40:27",
+      "event": "scoring job started",
+      "job": "f188e396653290bba1c84d44950adc06"
+    },
+    {
+      "t": "00:40:27",
+      "event": "producer started",
+      "rate_per_second": 8000.0,
+      "expected_seconds": 198
+    },
+    {
+      "t": "00:41:19",
+      "event": "taskmanager container killed (SIGKILL) and started again",
+      "crash": 1
+    },
+    {
+      "t": "00:41:31",
+      "event": "job restored from its last checkpoint",
+      "restores": 1,
+      "checkpoints_before_crash": 2
+    },
+    {
+      "t": "00:42:22",
+      "event": "taskmanager container killed (SIGKILL) and started again",
+      "crash": 2
+    },
+    {
+      "t": "00:42:40",
+      "event": "job restored from its last checkpoint",
+      "restores": 2,
+      "checkpoints_before_crash": 3
+    },
+    {
+      "t": "00:43:38",
+      "event": "stopped with savepoint",
+      "savepoint": "s3://warehouse/flink/savepoints/savepoint-65d69f-97084f540fc2",
+      "producer_still_sending": true
+    },
+    {
+      "t": "00:43:51",
+      "event": "resumed from savepoint",
+      "job": "ec66e0298a39a21f05fcb0f0c93f968f"
+    },
+    {
+      "t": "00:43:51",
+      "event": "producer finished",
+      "output": "sent 1,582,338 messages to mobility.trip-events.v1"
+    },
+    {
+      "t": "00:45:58",
+      "event": "bronze settled",
+      "rows": 1565104
+    },
+    {
+      "t": "00:47:00",
+      "event": "gold settled",
+      "rows": 81429
+    }
+  ],
+  "checks": {
+    "bronze_rows": {
+      "actual": 1565104,
+      "expected": 1565104,
+      "ok": true
+    },
+    "bronze_distinct_event_ids": {
+      "actual": 1565104,
+      "expected": 1565104,
+      "ok": true
+    },
+    "rejected_rows": {
+      "actual": 1567,
+      "expected": 1567,
+      "ok": true
+    },
+    "rejected_by_rule": {
+      "actual": {
+        "zone_in_range": 1185,
+        "fare_not_negative": 382
+      },
+      "expected": {
+        "zone_in_range": 1185,
+        "fare_not_negative": 382
+      },
+      "ok": true
+    },
+    "dead_letter_topic_by_rule": {
+      "actual": {
+        "zone_in_range": 1185,
+        "fare_not_negative": 382
+      },
+      "expected": {
+        "zone_in_range": 1185,
+        "fare_not_negative": 382
+      },
+      "ok": true
+    },
+    "zone_type_cells_that_differ": {
+      "actual": 0,
+      "expected": 0,
+      "ok": true
+    },
+    "silver_windows": {
+      "actual": 173608,
+      "expected": 173608,
+      "ok": true
+    },
+    "silver_cells_that_differ_from_ground_truth": {
+      "actual": 0,
+      "expected": 0,
+      "ok": true
+    },
+    "late_events": {
+      "actual": 9391,
+      "expected": 9391,
+      "ok": true
+    },
+    "late_events_are_exactly_the_injected_ones": {
+      "actual": true,
+      "expected": true,
+      "ok": true
+    },
+    "reconciliation_bronze_minus_late_vs_silver": {
+      "actual": 0,
+      "expected": 0,
+      "ok": true
+    },
+    "every_crash_forced_a_restore": {
+      "actual": 2,
+      "expected": ">= 2",
+      "ok": true
+    },
+    "savepoint_taken_mid_stream": {
+      "actual": true,
+      "expected": true,
+      "ok": true
+    }
+  },
+  "ok": true
+}

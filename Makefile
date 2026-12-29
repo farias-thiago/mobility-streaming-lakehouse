@@ -1,6 +1,7 @@
 COMPOSE = docker compose --env-file .env -f docker/compose.yaml
+COMPOSE_AWS = docker compose --env-file .env --env-file terraform/runner.env -f docker/compose.yaml -f docker/compose.aws.yaml
 
-.PHONY: up up-query up-airflow up-lineage up-obs down ps logs bucket smoke
+.PHONY: up up-query up-airflow up-lineage up-obs up-aws down ps logs bucket smoke
 
 .env:
 	cp .env.example .env
@@ -9,6 +10,10 @@ COMPOSE = docker compose --env-file .env -f docker/compose.yaml
 up: .env  ## build and start the core (Redpanda, S3, Iceberg catalog, Flink), then create the warehouse bucket
 	$(COMPOSE) up -d --build --wait
 	$(MAKE) bucket
+
+up-aws:  ## AWS mode: Flink writes Iceberg to S3 + Glue (terraform apply first); run jobs with MOBILITY_CATALOG=aws
+	$(COMPOSE_AWS) up -d --wait jobmanager taskmanager
+	$(COMPOSE_AWS) --profile query up -d trino
 
 up-query:  ## Trino (needed for DDL, checks and the report)
 	$(COMPOSE) --profile query up -d --wait trino

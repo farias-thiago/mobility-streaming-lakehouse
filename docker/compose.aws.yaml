@@ -1,0 +1,13 @@
+# AWS mode, layered on compose.yaml by `make up-aws`: Flink writes the Iceberg tables to Amazon S3 with the Glue
+# catalog (flink/sql/00_catalog_aws.sql) using the runner user's key from terraform/runner.env (git-ignored).
+# Checkpoints stay on the local SeaweedFS: Flink's own S3 filesystem keeps its keys from FLINK_PROPERTIES.
+x-aws-env: &aws-env
+  AWS_ACCESS_KEY_ID: ${RUNNER_AWS_ACCESS_KEY_ID:?run terraform apply first}
+  AWS_SECRET_ACCESS_KEY: ${RUNNER_AWS_SECRET_ACCESS_KEY:?run terraform apply first}
+  AWS_REGION: ${RUNNER_AWS_REGION:-us-east-1}
+
+services:
+  jobmanager:
+    environment: *aws-env
+  taskmanager:
+    environment: *aws-env
