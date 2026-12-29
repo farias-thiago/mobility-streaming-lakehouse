@@ -1,0 +1,82 @@
+[
+  {
+    "table": "bronze.trip_events",
+    "files": [
+      26,
+      8
+    ],
+    "bytes": [
+      43367472,
+      37921300
+    ],
+    "snapshots": [
+      46,
+      1
+    ],
+    "seconds": 31.7
+  },
+  {
+    "table": "bronze.trip_events_rejected",
+    "files": [
+      6,
+      1
+    ],
+    "bytes": [
+      65993,
+      38165
+    ],
+    "snapshots": [
+      46,
+      1
+    ],
+    "seconds": 10.4
+  },
+  {
+    "table": "silver.zone_demand_5m",
+    "files": [
+      36,
+      1
+    ],
+    "bytes": [
+      11197890,
+      1390366
+    ],
+    "snapshots": [
+      45,
+      1
+    ],
+    "seconds": 24.9
+  },
+  {
+    "table": "silver.late_events",
+    "files": [
+      12,
+      1
+    ],
+    "bytes": [
+      272991,
+      219076
+    ],
+    "snapshots": [
+      46,
+      1
+    ],
+    "seconds": 12.2
+  },
+  {
+    "table": "gold.zone_demand_1h",
+    "files": [
+      6,
+      1
+    ],
+    "bytes": [
+      1527644,
+      1477880
+    ],
+    "snapshots": [
+      45,
+      1
+    ],
+    "seconds": 13.3
+  }
+]
