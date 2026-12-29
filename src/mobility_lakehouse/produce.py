@@ -72,9 +72,12 @@ def record(row: dict) -> dict:
     return out
 
 
-def send(bootstrap: str, registry: str, speed: float, limit: int | None, rate: float = 0) -> int:
+def send(
+    bootstrap: str, registry: str, speed: float, limit: int | None, rate: float = 0, shard: tuple[int, int] = (0, 1)
+) -> int:
     """Send the replay in send-time order. `speed` paces by event time; `rate` caps messages per second instead
-    (the chaos test uses it so the stream is still flowing when the TaskManager is killed)."""
+    (the chaos test uses it so the stream is still flowing when the TaskManager is killed). `shard` (i, n) sends
+    every n-th message starting at i, so n processes can share the replay when one Python process is too slow."""
     from confluent_kafka import SerializingProducer  # noqa: PLC0415 (only needed to send)
     from confluent_kafka.schema_registry import SchemaRegistryClient  # noqa: PLC0415
     from confluent_kafka.schema_registry.avro import AvroSerializer  # noqa: PLC0415
@@ -83,6 +86,7 @@ def send(bootstrap: str, registry: str, speed: float, limit: int | None, rate: f
     log = pd.read_parquet(REPLAY / "events.parquet")
     if limit:
         log = log.head(limit)
+    log = log.iloc[shard[0] :: shard[1]]
     serializer = AvroSerializer(SchemaRegistryClient({"url": registry}), (CONTRACTS / "trip_event.avsc").read_text())
     producer = SerializingProducer(
         {
@@ -125,13 +129,16 @@ def main() -> None:
     s.add_argument("--speed", type=float, default=0, help="event-time seconds per wall second; 0 = as fast as possible")
     s.add_argument("--limit", type=int)
     s.add_argument("--rate", type=float, default=0, help="messages per second; 0 = no cap")
+    s.add_argument("--shard", default="0/1", help="i/n: send every n-th message starting at i")
     args = a.parse_args()
     if args.cmd == "prepare":
         m = prepare(args.months, args.days, Faults(seed=args.seed))
         keys = ["sent", "unique_events", "duplicates", "invalid", "late_within", "late_beyond", "expected_bronze"]
         print(json.dumps({k: m[k] for k in keys} | {"anomalies": len(m["anomalies"])}, indent=2))
     else:
-        print(f"sent {send(args.bootstrap, args.registry, args.speed, args.limit, args.rate):,} messages to {TOPIC}")
+        i, n = (int(x) for x in args.shard.split("/"))
+        sent = send(args.bootstrap, args.registry, args.speed, args.limit, args.rate, (i, n))
+        print(f"sent {sent:,} messages to {TOPIC}")
 
 
 if __name__ == "__main__":
