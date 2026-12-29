@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -72,12 +73,21 @@ def slot_key(window_start: pd.Series) -> pd.DataFrame:
     )  # fmt: skip
 
 
-def history_windows(pickups: pd.DataFrame) -> pd.DataFrame:
-    """Every zone × window over the history span, zeros included (a quiet hour is a real observation)."""
+def bucket_counts(pickups: pd.DataFrame) -> pd.DataFrame:
+    """Pickups per zone and 15-minute bucket: (zone_id, bucket, n)."""
     bucket = pickups["event_time"].dt.floor(SLIDE)
-    grid = pd.date_range(bucket.min(), bucket.max(), freq=SLIDE)
-    zones = np.sort(pickups["zone_id"].unique())
-    per = pickups.assign(bucket=bucket).groupby(["zone_id", "bucket"]).size()
+    return pickups.assign(bucket=bucket).groupby(["zone_id", "bucket"]).size().rename("n").reset_index()
+
+
+def history_windows(pickups: pd.DataFrame) -> pd.DataFrame:
+    """Every zone × window over the history span, zeros included (a quiet hour is a real observation).
+
+    Takes pickups (zone_id, event_time) or bucket counts already made by bucket_counts (zone_id, bucket, n).
+    """
+    counts = pickups if "n" in pickups else bucket_counts(pickups)
+    grid = pd.date_range(counts["bucket"].min(), counts["bucket"].max(), freq=SLIDE)
+    zones = np.sort(counts["zone_id"].unique())
+    per = counts.groupby(["zone_id", "bucket"])["n"].sum()
     mat = per.unstack(fill_value=0).reindex(index=zones, columns=grid, fill_value=0).to_numpy()
     csum = np.concatenate([np.zeros((len(zones), 1), dtype=np.int64), mat.cumsum(axis=1)], axis=1)
     windows = csum[:, STEPS:] - csum[:, :-STEPS]  # window i covers buckets i .. i+3
@@ -324,16 +334,43 @@ def load_bases() -> dict:
             "static": pd.read_parquet(DATA / "anomaly" / "static.parquet")}  # fmt: skip
 
 
-def cmd_baseline() -> None:
-    from mobility_lakehouse.events import clean, download
+def history_pickups(months: list[str]) -> pd.DataFrame:
+    import pyarrow.parquet as pq  # noqa: PLC0415
 
-    pickups = []
-    for month in HISTORY:
-        trips, _ = clean(pd.read_parquet(download(month, DATA / "tlc")), month)
-        pickups.append(
-            pd.DataFrame({"zone_id": trips["pickup_zone"].astype("int32"), "event_time": trips["pickup_at"]})
-        )
-    windows = history_windows(pd.concat(pickups, ignore_index=True))
+    from mobility_lakehouse.events import COLUMNS, clean, download
+
+    counts = []
+    for month in months:
+        # the cleaning rules are row by row, so a month can be read in batches: memory stays flat (Airflow has 2 GB)
+        for batch in pq.ParquetFile(download(month, DATA / "tlc")).iter_batches(1_000_000, columns=list(COLUMNS)):
+            trips, _ = clean(batch.to_pandas(), month, with_ids=False)
+            pickups = pd.DataFrame({"zone_id": trips["pickup_zone"].astype("int32"), "event_time": trips["pickup_at"]})
+            counts.append(bucket_counts(pickups))
+    return pd.concat(counts, ignore_index=True)
+
+
+def months_before(month: str) -> list[str]:
+    """The raw months that cover the TRAIN_WEEKS weeks before `month` starts."""
+    start = pd.Timestamp(f"{month}-01")
+    first = (start - pd.Timedelta(weeks=TRAIN_WEEKS)).to_period("M")
+    return [str(m) for m in pd.period_range(first, start.to_period("M") - 1, freq="M")]
+
+
+def retrain(month: str) -> dict:
+    """The baseline in force for `month`, learned from the weeks before it; replaces that month's rows only."""
+    new = baselines(history_windows(history_pickups(months_before(month))), [month])
+    (DATA / "anomaly").mkdir(parents=True, exist_ok=True)
+    for name, df in new.items():
+        path = DATA / "anomaly" / f"{name}.parquet"
+        old = pd.read_parquet(path) if path.exists() else df.iloc[:0]
+        pd.concat([old[old["model_month"] != month], df], ignore_index=True).to_parquet(path, index=False)
+    loaded = cmd_load(months=[month])
+    return {"month": month, "trained_on": months_before(month), "zones": int(new["seasonal"]["zone_id"].nunique()),
+            "rows": int(len(new["seasonal"])), "loaded": loaded}  # fmt: skip
+
+
+def cmd_baseline() -> None:
+    windows = history_windows(history_pickups(HISTORY))
     (DATA / "anomaly").mkdir(parents=True, exist_ok=True)
     for name, df in baselines(windows, [TUNE, TEST]).items():
         df.to_parquet(DATA / "anomaly" / f"{name}.parquet", index=False)
@@ -359,22 +396,49 @@ def cmd_tune() -> None:
 
 
 def _psql(sql: str, db: str, stdin: bytes | None = None) -> str:
+    """Run SQL in the catalog Postgres: direct when MOBILITY_FEATURES_DSN is set (in Airflow), else docker exec."""
+    dsn = os.environ.get("MOBILITY_FEATURES_DSN")
+    if dsn:
+        import psycopg  # noqa: PLC0415
+
+        with psycopg.connect(dsn.rsplit("/", 1)[0] + "/" + db, autocommit=True) as conn, conn.cursor() as cur:
+            if stdin is not None:
+                with cur.copy(sql) as copy:
+                    copy.write(stdin)
+                return ""
+            out = []
+            for statement in [x for x in sql.split(";") if x.strip()]:
+                cur.execute(statement)
+                if cur.description:
+                    out += ["|".join(map(str, row)) for row in cur.fetchall()]
+            return "\n".join(out)
     from mobility_lakehouse.flink import COMPOSE
 
     cmd = [*COMPOSE, "exec", "-T", "catalog-db", "psql", "-v", "ON_ERROR_STOP=1", "-qAt", "-U", "iceberg", "-d", db]
     return subprocess.run([*cmd, "-c", sql], input=stdin, check=True, capture_output=True).stdout.decode()
 
 
-def cmd_load() -> None:
-    """The seasonal baseline goes to Postgres: the Flink job enriches each window with a JDBC lookup join."""
+COLUMNS = ["zone_id", "dow", "slot", "model_month", "median", "sigma", "prev_day_median"]
+
+
+def cmd_load(months: list[str] | None = None) -> int:
+    """The seasonal baseline goes to Postgres, where the scoring job looks it up; `months` replaces only those."""
     if "features" not in _psql("SELECT datname FROM pg_database", "iceberg").split():
         _psql("CREATE DATABASE features", "iceberg")
-    _psql("DROP TABLE IF EXISTS zone_baseline; CREATE TABLE zone_baseline (zone_id int, dow int, slot int, "
-          "model_month text, median double precision, sigma double precision, prev_day_median double precision, "
+    _psql("CREATE TABLE IF NOT EXISTS zone_baseline (zone_id int, dow int, slot int, model_month text, "
+          "median double precision, sigma double precision, prev_day_median double precision, "
           "PRIMARY KEY (zone_id, dow, slot, model_month))", "features")  # fmt: skip
-    b = load_bases()["seasonal"][["zone_id", "dow", "slot", "model_month", "median", "sigma", "prev_day_median"]]
+    b = load_bases()["seasonal"][COLUMNS]
+    if months:
+        b = b[b["model_month"].isin(months)]
+        _psql("DELETE FROM zone_baseline WHERE model_month IN (" + ", ".join(f"'{m}'" for m in months) + ")",
+              "features")  # fmt: skip
+    else:
+        _psql("TRUNCATE zone_baseline", "features")
     _psql("COPY zone_baseline FROM STDIN WITH (FORMAT csv)", "features", b.to_csv(index=False, header=False).encode())
-    print("zone_baseline rows:", _psql("SELECT count(*) FROM zone_baseline", "features").strip())
+    n = int(_psql("SELECT count(*) FROM zone_baseline", "features").strip())
+    print("zone_baseline rows:", n)
+    return n
 
 
 def flink_windows() -> pd.DataFrame:

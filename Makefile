@@ -1,6 +1,6 @@
 COMPOSE = docker compose --env-file .env -f docker/compose.yaml
 
-.PHONY: up up-query up-airflow up-obs down ps logs bucket smoke
+.PHONY: up up-query up-airflow up-lineage up-obs down ps logs bucket smoke
 
 .env:
 	cp .env.example .env
@@ -13,14 +13,19 @@ up: .env  ## build and start the core (Redpanda, S3, Iceberg catalog, Flink), th
 up-query:  ## Trino (needed for DDL, checks and the report)
 	$(COMPOSE) --profile query up -d --wait trino
 
-up-airflow:
-	$(COMPOSE) --profile orchestration up -d --wait airflow
+up-airflow:  ## Airflow with the DAGs in airflow/dags (UI on :8088)
+	$(COMPOSE) --profile orchestration up -d --build --wait airflow
+
+up-lineage:  ## Marquez for OpenLineage (UI on :3001); its database lives in the catalog Postgres
+	$(COMPOSE) exec -T catalog-db sh -c "psql -U iceberg -tAc \"SELECT 1 FROM pg_database WHERE datname='marquez'\" | grep -q 1 \
+	  || psql -U iceberg -c 'CREATE DATABASE marquez'"
+	$(COMPOSE) --profile lineage up -d marquez marquez-web
 
 up-obs:
 	$(COMPOSE) --profile observability up -d --wait prometheus grafana
 
 down:  ## stop everything, profiles included (volumes kept)
-	$(COMPOSE) --profile query --profile orchestration --profile observability down
+	$(COMPOSE) --profile query --profile orchestration --profile lineage --profile observability down
 
 ps:
 	$(COMPOSE) ps

@@ -34,12 +34,12 @@ def download(month: str, folder: Path) -> Path:
     return path
 
 
-def clean(raw: pd.DataFrame, month: str) -> tuple[pd.DataFrame, dict[str, int]]:
+def clean(raw: pd.DataFrame, month: str, with_ids: bool = True) -> tuple[pd.DataFrame, dict[str, int]]:
     """Keep trips that a valid event stream could carry; return the trips and how many each rule removed.
 
     Raw TLC data has refunds (negative fares), zero-length or multi-day trips and timestamps outside the month.
     Removing them here means every contract violation downstream is one we injected, so the dead-letter count
-    can be checked exactly.
+    can be checked exactly. with_ids=False skips the trip ids (millions of strings) when only counts are needed.
     """
     df = raw.rename(columns=COLUMNS)[list(COLUMNS.values())].copy()
     start = pd.Timestamp(f"{month}-01")
@@ -59,7 +59,8 @@ def clean(raw: pd.DataFrame, month: str) -> tuple[pd.DataFrame, dict[str, int]]:
         removed[name] = int(bad.sum())
         keep &= ~bad
     out = df[keep].reset_index(drop=True)
-    out.insert(0, "trip_id", [f"{month.replace('-', '')}-{i:08d}" for i in range(len(out))])
+    if with_ids:
+        out.insert(0, "trip_id", [f"{month.replace('-', '')}-{i:08d}" for i in range(len(out))])
     return out, removed
 
 

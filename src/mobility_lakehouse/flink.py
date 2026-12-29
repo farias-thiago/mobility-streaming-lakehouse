@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import time
 import urllib.request
@@ -111,8 +112,12 @@ def submit(name: str, from_savepoint: bool = False) -> str:
 def trino(sql: str) -> list[tuple]:
     import trino as trino_client  # noqa: PLC0415
 
-    conn = trino_client.dbapi.connect(
-        host="localhost", port=8080, user="mobility", catalog="iceberg", request_timeout=300
+    conn = trino_client.dbapi.connect(  # MOBILITY_TRINO_HOST: the trino service, when this runs inside Airflow
+        host=os.environ.get("MOBILITY_TRINO_HOST", "localhost"),
+        port=8080,
+        user="mobility",
+        catalog="iceberg",
+        request_timeout=300,
     )
     cur = conn.cursor()
     rows: list[tuple] = []

@@ -19,3 +19,13 @@ rules:
 late_data:
   watermark: 2 minutes behind the highest event time seen
   allowed_lateness: 1 hour (windows are corrected); later events go to a late-events table and are counted
+# Checked by the data_quality DAG after every reconciliation; a breach fails the run (mobility_lakehouse.ops).
+quality:
+  processing_latency_p99_seconds: {max: 120}   # Kafka append to Flink processing, 99th percentile
+  dead_letter_share: {max: 0.005}              # rejected / (bronze + rejected)
+  late_share: {max: 0.01}                      # too-late events / bronze
+  contract_rule_violations_in_bronze: {max: 0}
+  duplicate_event_ids_in_bronze: {max: 0}
+  bronze_hours_without_silver: {max: 0}
+  gold_alert_share: {max: 0.02}                # alert windows / scored windows
+  gold_windows_without_baseline_share: {max: 0.05}

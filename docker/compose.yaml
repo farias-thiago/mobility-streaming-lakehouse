@@ -152,7 +152,8 @@ services:
     volumes:
       - ./trino/catalog:/etc/trino/catalog:ro
       - ./trino/jvm.config:/etc/trino/jvm.config:ro
-    mem_limit: 2000m
+    # heap 1.3 GB; the rest is native memory, which compaction's Parquet writers need (2000m was OOM-killed)
+    mem_limit: 2600m
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
       interval: 5s
@@ -160,24 +161,62 @@ services:
       start_period: 600s  # starts last and slowest when the whole stack boots together
 
   airflow:
-    image: apache/airflow:3.4.1
+    build: ./airflow
+    image: mobility/airflow:3.4.1
     profiles: [orchestration]
     command: standalone
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/mobility/airflow/dags
       AIRFLOW__API__PORT: "8080"
       AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "60"
       AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "60"
+      # lineage of every task goes to Marquez (profile lineage); without it the events are dropped, nothing fails
+      AIRFLOW__OPENLINEAGE__NAMESPACE: mobility
+      AIRFLOW__OPENLINEAGE__TRANSPORT: '{"type": "http", "url": "http://marquez:5000", "endpoint": "api/v1/lineage"}'
+      PYTHONPATH: /opt/mobility/src
+      MOBILITY_TRINO_HOST: trino
+      MOBILITY_FEATURES_DSN: postgresql://iceberg:${LOCAL_CATALOG_DB_PASSWORD}@catalog-db:5432/features
     ports: ["8088:8080"]
     volumes:
-      - ../airflow/dags:/opt/airflow/dags
+      - ..:/opt/mobility
       - airflow:/opt/airflow
-    mem_limit: 1600m
+    mem_limit: 2600m  # Airflow itself takes ~1 GB; the monthly retrain peaks at ~1.5 GB
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:8080/api/v2/monitor/health"]
       interval: 10s
       retries: 30
+
+  marquez:
+    image: marquezproject/marquez:0.51.1
+    platform: linux/amd64  # the only published build
+    profiles: [lineage]
+    volumes: ["./marquez/marquez.yml:/opt/marquez/marquez.yml:ro"]
+    environment:
+      MARQUEZ_CONFIG: /opt/marquez/marquez.yml
+      MARQUEZ_PORT: "5000"
+      MARQUEZ_ADMIN_PORT: "5001"
+      POSTGRES_HOST: catalog-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: marquez
+      POSTGRES_USER: iceberg
+      POSTGRES_PASSWORD: ${LOCAL_CATALOG_DB_PASSWORD}
+    ports: ["5002:5000"]
+    mem_limit: 700m
+    depends_on:
+      catalog-db: {condition: service_healthy}
+
+  marquez-web:
+    image: marquezproject/marquez-web:0.51.1
+    platform: linux/amd64
+    profiles: [lineage]
+    environment:
+      MARQUEZ_HOST: marquez
+      MARQUEZ_PORT: "5000"
+      WEB_PORT: "3000"
+    ports: ["3001:3000"]
+    mem_limit: 300m
 
   prometheus:
     image: prom/prometheus:v3.17.0
